@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <title>P2P 通话</title>
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.3/dist/mqtt.min.js"></script>
 <style>
 :root{--bg:#0b0f17;--card:#151d2e;--line:#25304a;--txt:#e7ecf5;--dim:#93a0b8;--acc:#4f8cff;--good:#34d399;--bad:#f87171;--warn:#fbbf24}
 *{box-sizing:border-box}
@@ -15,7 +16,6 @@ header h1{font-size:17px;margin:0;font-weight:650}
 header .me{margin-left:auto;font-size:13px;color:var(--dim)}
 .dot{width:9px;height:9px;border-radius:50%;background:var(--dim);display:inline-block;flex:none}
 .dot.ok{background:var(--good);box-shadow:0 0 0 3px rgba(52,211,153,.15)}
-.dot.bad{background:var(--bad)}
 main{max-width:520px;margin:0 auto;padding:16px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px}
 input{width:100%;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:#0d1424;color:var(--txt);font-size:15px;outline:none;margin:6px 0 12px}
@@ -35,6 +35,7 @@ h2{font-size:15px;margin:20px 0 10px;color:var(--dim);font-weight:600}
 video{width:100%;border-radius:12px;background:#000}
 .row{display:flex;gap:10px;margin:10px 0}
 .row .btn{flex:1}
+.note{font-size:12px;color:var(--dim);line-height:1.6}
 </style>
 </head>
 <body>
@@ -45,13 +46,15 @@ video{width:100%;border-radius:12px;background:#000}
     <h2 style="margin-top:0">取个名字就能用</h2>
     <input id="nameInput" placeholder="你的用户名（好友用它找你）" autocomplete="off"/>
     <button class="btn" id="loginBtn">登录并上线</button>
-    <p style="font-size:12px;color:var(--dim)">好友输入同一个后端地址 + 你的用户名即可加你。</p>
+    <p class="note">
+      无需注册、无需后端服务器。在线状态走公共 MQTT（HiveMQ 免费节点），
+      音视频通过 WebRTC 点对点直连。好友输入你的用户名即可加你、看你在线、给你打电话。
+    </p>
     <details style="margin-top:14px">
-      <summary style="font-size:13px;color:var(--dim);cursor:pointer">高级：设置后端桥梁地址</summary>
-      <input id="bridgeInput" placeholder="wss://你的worker.workers.dev/ws" autocomplete="off" style="margin-top:8px"/>
-      <button class="btn ghost" id="bridgeBtn">保存桥梁地址</button>
-      <p id="bridgeState" style="font-size:12px;color:var(--dim)"></p>
-      <p style="font-size:12px;color:var(--dim)">留空则仅用房间码直连（不需要后端）；填入 Worker 地址可解锁好友在线状态。</p>
+      <summary style="font-size:13px;color:var(--dim);cursor:pointer">高级：自定义 MQTT 节点</summary>
+      <input id="brokerInput" placeholder="wss://broker.hivemq.com:8884/mqtt" autocomplete="off" style="margin-top:8px"/>
+      <button class="btn ghost" id="brokerBtn">保存节点</button>
+      <p class="note">默认使用 HiveMQ 公共节点，留空即可。想自建可填自己的地址。</p>
     </details>
   </section>
 
@@ -90,11 +93,19 @@ video{width:100%;border-radius:12px;background:#000}
 (() => {
 "use strict";
 const $ = id => document.getElementById(id);
-const NS = "p2pcall-";
-const getBridge = () => (localStorage.getItem("bridge") || "").trim();
-let ws, me = "", peer = null, call = null, currentPeer = null;
+const NS = "p2pcall-";          // PeerJS peer id 前缀
+const T = "p2pcall/v1";         // MQTT 主题前缀
+const DEFAULT_BROKER = "wss://broker.hivemq.com:8884/mqtt";
+const PRESENCE_TTL = 90;        // 秒，超过视为离线
+const HEARTBEAT = 30;           // 秒，在线心跳间隔
+
+const getBroker = () => (localStorage.getItem("broker") || DEFAULT_BROKER).trim();
+let mqttClient = null, me = "", peer = null, call = null, currentPeer = null;
 let localStream = null, micOn = true, ringing = false;
 let friends = JSON.parse(localStorage.getItem("friends") || "[]");
+let pendingAnswer = false, incomingFrom = null, heartbeatTimer = null;
+// 好友在线时间戳：{name: lastSeenTs}
+const presence = {};
 
 const show = v => ["loginView","mainView","callView"].forEach(x => $(x).classList.toggle("hidden", x !== v));
 const toast = (t,ms=2500) => { $("toast").textContent=t; $("toast").classList.remove("hidden"); setTimeout(()=>$("toast").classList.add("hidden"),ms); };
@@ -114,61 +125,81 @@ $("addBtn").onclick = () => {
   localStorage.setItem("friends", JSON.stringify(friends));
   $("friendInput").value = "";
   renderFriends();
-  sendPresence();
+  subscribeAll();
 };
-// 桥梁地址配置
-$("bridgeBtn").onclick = () => {
-  const v = $("bridgeInput").value.trim();
-  if (v) localStorage.setItem("bridge", v); else localStorage.removeItem("bridge");
-  $("bridgeState").textContent = v ? "已保存，重新登录生效。" : "未设置（仅房间码直连模式）。";
+$("brokerBtn").onclick = () => {
+  const v = $("brokerInput").value.trim();
+  if (v && v !== DEFAULT_BROKER) localStorage.setItem("broker", v);
+  else localStorage.removeItem("broker");
+  toast("已保存，重新登录生效");
 };
-$("bridgeInput").value = getBridge();
-$("bridgeState").textContent = getBridge() ? "当前：已配置后端。" : "当前：未配置（仅房间码直连）。";
+$("brokerInput").value = getBroker();
 
 function enterMain(){
   show("mainView");
   $("me").textContent = me;
   renderFriends();
-  if (getBridge()) connect();       // 有后端才连
-  else { $("me").textContent = me + "（直连模式）"; toast("未配置后端：可通话，但无好友在线状态"); }
+  connectMQTT();
 }
 
-// ---------- WebSocket 桥梁 ----------
-function connect(){
-  const B = getBridge();
-  if (!B) return enterMain();
-  try { ws = new WebSocket(B); } catch(e){ toast("后端地址无效"); return enterMain(); }
-  ws.onopen = () => {
-    ws.send(JSON.stringify({t:"hello", user:me}));
-    show("mainView");
-    $("me").textContent = me;
-    renderFriends();
-    sendPresence();
-  };
-  ws.onmessage = ev => {
-    const m = JSON.parse(ev.data);
-    switch(m.t){
-      case "hello_ok": break;
-      case "presence": renderOnline(m.online); break;
-      case "friend_online": toast(m.user+" 上线了"); break;
-      case "friend_offline": toast(m.user+" 离线了"); break;
-      case "call": onIncoming(m); break;
-      case "answer": call && call.signal(m.answer); setStatus("已接通"); break;
-      case "ice": call && call.signal({candidate:m.candidate}); break;
-      case "reject": endCall(); toast("对方拒绝了"); break;
-      case "busy": endCall(); toast("对方忙"); break;
-      case "hangup": endCall(); toast("对方已挂断"); break;
-      case "error": if(m.msg==="user_offline") toast("对方不在线"); break;
-    }
-  };
-  ws.onclose = () => {
-    if (!getBridge()) return;                 // 无后端不重连
-    setStatus("连接断开，重连中…");
-    setTimeout(()=>{ if(me && getBridge()) connect(); }, 3000);
-  };
+// ---------- MQTT：在线状态 + 来电响铃（免后端） ----------
+function connectMQTT(){
+  if (mqttClient) return;
+  if (typeof mqtt === "undefined") { toast("MQTT 库加载失败"); return; }
+  const url = getBroker();
+  mqttClient = mqtt.connect(url, {
+    clientId: "p2pcall-" + me + "-" + Math.random().toString(16).slice(2,8),
+    clean: true, reconnectPeriod: 3000, keepalive: 30,
+  });
+  mqttClient.on("connect", () => {
+    $("me").textContent = me + " · 在线";
+    // 订阅自己：收来电 + 系统回执
+    mqttClient.subscribe(`${T}/call/${me}`, {qos:0});
+    mqttClient.subscribe(`${T}/sys/${me}`, {qos:0});
+    subscribeAll();
+    publishPresence(true);
+    heartbeatTimer = setInterval(() => publishPresence(true), HEARTBEAT * 1000);
+  });
+  mqttClient.on("message", onMqttMessage);
+  mqttClient.on("error", e => { /* 公共节点偶发错误，忽略 */ });
 }
-const send = o => ws && ws.readyState===1 && ws.send(JSON.stringify(o));
-const sendPresence = () => send({t:"presence", friends});
+function subscribeAll(){
+  if (!mqttClient) return;
+  friends.forEach(f => mqttClient.subscribe(`${T}/presence/${f}`, {qos:0}));
+  renderOnline();
+}
+function publishPresence(online){
+  if (!mqttClient) return;
+  const payload = JSON.stringify({ user: me, online, ts: Date.now() });
+  // retain=true：好友上线立即可读到最近状态；下线时发空消息清除
+  mqttClient.publish(`${T}/presence/${me}`, online ? payload : "", {retain:true, qos:0});
+}
+function publishTo(user, topic, obj){
+  if (!mqttClient) return;
+  mqttClient.publish(`${T}/${topic}/${user}`, JSON.stringify(obj), {qos:0});
+}
+function onMqttMessage(topic, msg){
+  const parts = topic.split("/");
+  const kind = parts[1], from = parts[2];
+  const text = msg.toString();
+  if (kind === "presence") {
+    if (!text) { presence[from] = 0; renderOnline(); return; }
+    try { const d = JSON.parse(text); presence[d.user] = d.online ? Date.now() : 0; renderOnline(); } catch(_){}
+    return;
+  }
+  if (from === me) return; // 自己发的忽略
+  let d = {}; try { d = JSON.parse(text); } catch(_){}
+  if (kind === "call") {
+    onIncoming(from);
+  } else if (kind === "sys") {
+    if (d.r === "reject") { endCall(); toast("对方拒绝了"); }
+    else if (d.r === "accept") setStatus("对方已接受…");
+  }
+}
+function isOnline(name){
+  const last = presence[name] || 0;
+  return (Date.now() - last) < PRESENCE_TTL * 1000;
+}
 
 // ---------- 好友渲染 ----------
 function renderFriends(){
@@ -182,32 +213,34 @@ function renderFriends(){
     b.onclick = () => startCall(f);
     li.appendChild(b); ul.appendChild(li);
   });
+  renderOnline();
 }
-function renderOnline(online){
+function renderOnline(){
   friends.forEach(f => {
     const d = document.querySelector(`[data-dot="${f}"]`);
     const s = document.querySelector(`[data-st="${f}"]`);
-    const on = (online||[]).includes(f);
+    const b = document.querySelector(`[data-call="${f}"]`);
+    const on = isOnline(f);
     if(d) d.className = "dot"+(on?" ok":"");
     if(s) s.textContent = on?"在线":"离线";
-    const b = document.querySelector(`[data-call="${f}"]`);
     if(b) b.disabled = !on;
   });
 }
+// 兜底：定期刷新在线状态（心跳超时判定）
+setInterval(renderOnline, 15000);
 
-// ---------- 通话（PeerJS P2P） ----------
-// 我方 peer id 固定为 NS+me，便于好友呼叫
+// ---------- 通话（PeerJS P2P，公共信令直连） ----------
 function ensurePeer(){
   return new Promise(res => {
     if(peer && !peer.destroyed) return res(peer);
     peer = new Peer(NS+me, {config:{iceServers:[{urls:"stun:stun.l.google.com:19302"}]}});
     peer.on("open", () => res(peer));
-    // 接收方：PeerJS 收到来电
+    // 接收方：PeerJS 收到来电（对方已通过 MQTT 响铃我们）
     peer.on("call", c => {
       call = c; currentPeer = incomingFrom || c.peer.replace(NS,"");
       c.on("stream", s => { $("remote").srcObject = s; setStatus("通话中"); });
       c.on("close", endCall);
-      if(pendingAnswer){ pendingAnswer=false; c.answer(localStream); setStatus("已接通"); }
+      if(pendingAnswer){ pendingAnswer=false; c.answer(localStream); setStatus("通话中"); }
     });
   });
 }
@@ -219,49 +252,50 @@ async function getMedia(){
 }
 async function startCall(to){
   if(ringing) return toast("已有通话");
+  if(!isOnline(to)) return toast(to+" 不在线");
   currentPeer = to;
   await getMedia();
-  const p = await ensurePeer();
-  // PeerJS 公共信令自动交换 SDP/ICE，这里只发起呼叫
-  call = p.call(NS+to, localStream);
+  await ensurePeer();
+  publishTo(to, "call", { from: me });      // MQTT 响铃
+  call = peer.call(NS+to, localStream);      // PeerJS 直连
   call.on("stream", s => { $("remote").srcObject = s; setStatus("通话中"); });
   call.on("close", endCall);
   call.on("error", e => setStatus("通话错误："+e.type));
   show("callView"); setStatus("呼叫 "+to+"…");
 }
-// 桥梁只负责来电响铃，WebRTC 信令由 PeerJS 公共云完成
-function onIncoming(m){
-  incomingFrom = m.from; ringing = true;
-  $("callerName").textContent = m.from;
+function onIncoming(from){
+  incomingFrom = from; ringing = true;
+  $("callerName").textContent = from;
   $("callBanner").classList.remove("hidden");
-  if(window.Android) Android.showCallNotification(m.from, "邀请你通话");
+  if(window.Android) Android.showCallNotification(from, "邀请你通话");
 }
-let pendingAnswer=false, incomingFrom=null;
 $("acceptBtn").onclick = async () => {
   $("callBanner").classList.add("hidden"); ringing=false;
   currentPeer = incomingFrom;
+  publishTo(incomingFrom, "sys", { r: "accept" });
   await getMedia();
   await ensurePeer();
-  if(call){ call.answer(localStream); setStatus("已接通"); }
-  else { pendingAnswer = true; } // call 事件稍后到，标记待应答
+  if(call){ call.answer(localStream); setStatus("通话中"); }
+  else { pendingAnswer = true; }
   show("callView");
 };
 $("rejectBtn").onclick = () => {
-  send({t:"reject", to:incomingFrom});
+  publishTo(incomingFrom, "sys", { r: "reject" });
   $("callBanner").classList.add("hidden"); ringing=false; incomingFrom=null;
 };
 function endCall(){ try{call&&call.close();}catch{} call=null; show("mainView"); setStatus("—"); }
-$("hangBtn").onclick = () => { send({t:"hangup", to:currentPeer}); endCall(); };
+$("hangBtn").onclick = () => { publishTo(currentPeer, "sys", { r: "hangup" }); endCall(); };
 $("muteBtn").onclick = () => {
   micOn=!micOn; localStream.getAudioTracks().forEach(t=>t.enabled=micOn);
   $("muteBtn").textContent = micOn?"🎙️ 静音":"🔇 已静音";
 };
 
+// 离开时清除在线状态
+window.addEventListener("beforeunload", () => { if(mqttClient) publishPresence(false); });
+
 // 自动登录
 const saved = localStorage.getItem("me");
 if(saved){ $("nameInput").value = saved; me = saved; enterMain(); }
-// 允许配置后端地址
-if(location.hash.startsWith("#bridge=")){ localStorage.setItem("bridge", location.hash.slice(8)); }
 })();
 </script>
 </body>
